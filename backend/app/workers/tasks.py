@@ -41,22 +41,29 @@ logger = logging.getLogger("inec_agent.workers.tasks")
 # Get settings
 settings = get_settings()
 
-# Create async engine for tasks
-_engine = create_async_engine(
-    settings.database.async_url,
-    echo=settings.debug,
-    pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=10,
-)
+# NOTE: Do NOT create the engine/session factory at module level.
+# Celery workers are synchronous; each task spins up a new event loop via
+# run_async(). Creating SQLAlchemy async engines at import time binds them
+# to whatever loop exists at that moment (or none), causing
+# "Future attached to a different loop" errors when the task's loop tries
+# to use them. Instead, create a fresh engine per-task inside run_async().
 
-_async_session_factory = async_sessionmaker(
-    _engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autocommit=False,
-    autoflush=False,
-)
+def _make_session_factory():
+    """Create a fresh async engine + session factory bound to the current loop."""
+    engine = create_async_engine(
+        settings.database.async_url,
+        echo=settings.debug,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=10,
+    )
+    return async_sessionmaker(
+        engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autocommit=False,
+        autoflush=False,
+    )
 
 
 def run_async(coro):
@@ -66,10 +73,20 @@ def run_async(coro):
     loop that may be running in the worker process.
     """
     loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     try:
         return loop.run_until_complete(coro)
     finally:
-        loop.close()
+        try:
+            # Cancel all pending tasks before closing
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
 
 
 class ScrapingTask(Task):
@@ -93,7 +110,7 @@ class ScrapingTask(Task):
 
     async def _async_save_checkpoint(self, checkpoint: JobCheckpoint) -> None:
         """Async implementation of checkpoint saving."""
-        async with _async_session_factory() as session:
+        async with _make_session_factory()() as session:
             try:
                 result = await session.execute(
                     select(ScrapingJob).where(ScrapingJob.id == uuid.UUID(checkpoint.job_id))
@@ -132,7 +149,7 @@ class ScrapingTask(Task):
 
     async def _async_update_job_progress(self, progress: JobProgress) -> None:
         """Async implementation of job progress update."""
-        async with _async_session_factory() as session:
+        async with _make_session_factory()() as session:
             try:
                 result = await session.execute(
                     select(ScrapingJob).where(ScrapingJob.id == uuid.UUID(progress.job_id))
@@ -226,7 +243,8 @@ async def _async_run_scraping_job(
     resume_from_checkpoint: bool,
 ) -> dict[str, Any]:
     """Async implementation of the scraping job."""
-    async with _async_session_factory() as session:
+    session_factory = _make_session_factory()
+    async with session_factory() as session:
         # Get or create job record
         result = await session.execute(
             select(ScrapingJob).where(ScrapingJob.id == uuid.UUID(job_id))
@@ -463,7 +481,7 @@ async def _save_job_state(
     error_message: str | None = None,
 ) -> None:
     """Save job state to database."""
-    async with _async_session_factory() as session:
+    async with _make_session_factory()() as session:
         try:
             result = await session.execute(
                 select(ScrapingJob).where(ScrapingJob.id == uuid.UUID(job_id))
@@ -550,7 +568,7 @@ async def _async_generate_csv_export(
     include_metadata: bool,
 ) -> dict[str, Any]:
     """Async implementation of CSV export generation."""
-    async with _async_session_factory() as session:
+    async with _make_session_factory()() as session:
         # Build query with filters
         query = (
             select(
@@ -744,7 +762,7 @@ async def _async_generate_json_export(
     aggregation_level: str | None,
 ) -> dict[str, Any]:
     """Async implementation of JSON export generation."""
-    async with _async_session_factory() as session:
+    async with _make_session_factory()() as session:
         export_data: dict[str, Any] = {
             "export_id": export_id,
             "format": "json",
@@ -1038,7 +1056,7 @@ def pause_scraping_job(job_id: str) -> dict[str, Any]:
 
 async def _async_pause_job(job_id: str) -> dict[str, Any]:
     """Async implementation of job pause."""
-    async with _async_session_factory() as session:
+    async with _make_session_factory()() as session:
         result = await session.execute(
             select(ScrapingJob).where(ScrapingJob.id == uuid.UUID(job_id))
         )
@@ -1083,7 +1101,7 @@ def resume_scraping_job(job_id: str) -> dict[str, Any]:
 
 async def _async_resume_job(job_id: str) -> dict[str, Any]:
     """Async implementation of job resume."""
-    async with _async_session_factory() as session:
+    async with _make_session_factory()() as session:
         result = await session.execute(
             select(ScrapingJob).where(ScrapingJob.id == uuid.UUID(job_id))
         )
@@ -1141,7 +1159,7 @@ def cancel_scraping_job(job_id: str) -> dict[str, Any]:
 
 async def _async_cancel_job(job_id: str) -> dict[str, Any]:
     """Async implementation of job cancellation."""
-    async with _async_session_factory() as session:
+    async with _make_session_factory()() as session:
         result = await session.execute(
             select(ScrapingJob).where(ScrapingJob.id == uuid.UUID(job_id))
         )
