@@ -6,15 +6,17 @@ Requirements: 6.1, 6.2, 6.3, 6.6
 """
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import asc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_async_session
 from app.models import ScrapingJob
+from app.models.job import JobLog
 
 router = APIRouter()
 
@@ -42,6 +44,19 @@ class JobResponse(BaseModel):
     processed_count: int
     success_count: int
     failed_count: int
+
+    class Config:
+        from_attributes = True
+
+
+class JobLogResponse(BaseModel):
+    """Single log entry for a scraping job."""
+
+    id: UUID
+    level: str          # DEBUG | INFO | WARNING | ERROR
+    message: str
+    log_metadata: dict | None = None
+    created_at: datetime
 
     class Config:
         from_attributes = True
@@ -228,3 +243,35 @@ async def cancel_job(
     await session.refresh(job)
 
     return JobResponse.model_validate(job)
+
+
+@router.get("/{job_id}/logs", response_model=list[JobLogResponse])
+async def get_job_logs(
+    job_id: UUID,
+    session: AsyncSession = Depends(get_async_session),
+    limit: int = 200,
+) -> list[JobLogResponse]:
+    """Return log entries for a scraping job, oldest-first.
+
+    Args:
+        job_id: Job UUID
+        limit: Max log entries to return (default 200)
+
+    Returns:
+        Ordered list of log entries with level, message, metadata and timestamp
+    """
+    # Verify job exists
+    job_result = await session.execute(
+        select(ScrapingJob).where(ScrapingJob.id == job_id)
+    )
+    if not job_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    result = await session.execute(
+        select(JobLog)
+        .where(JobLog.job_id == job_id)
+        .order_by(asc(JobLog.created_at))
+        .limit(limit)
+    )
+    logs = result.scalars().all()
+    return [JobLogResponse.model_validate(log) for log in logs]

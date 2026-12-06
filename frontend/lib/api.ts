@@ -2,7 +2,7 @@
  * API client for INEC Election Results backend
  */
 
-import { StateAggregationData, ScrapingJob } from '@/types';
+import { StateAggregationData, ScrapingJob, JobLog } from '@/types';
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1';
 
@@ -126,6 +126,7 @@ export const api = {
   cancelJob: (jobId: string) =>
     fetchApi<ScrapingJob>(`/jobs/${jobId}`, { method: 'DELETE' }),
   listJobs: () => fetchApi<ScrapingJob[]>('/jobs'),
+  getJobLogs: (jobId: string) => fetchApi<JobLog[]>(`/jobs/${jobId}/logs`),
 
   // Export endpoints
   exportCsv: (filters: Record<string, unknown>) =>

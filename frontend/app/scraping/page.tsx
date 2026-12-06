@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { api } from '@/lib/api';
-import { ScrapingJob, JobStatus } from '@/types';
+import { ScrapingJob, JobStatus, JobLog } from '@/types';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -293,6 +293,149 @@ function ImageTable({ rows }: { rows: ImageOCRRow[] }) {
   );
 }
 
+// ─── Logcat Panel ─────────────────────────────────────────────────────────────
+
+const LOG_LEVEL_STYLE: Record<JobLog['level'], string> = {
+  DEBUG:   'text-gray-400',
+  INFO:    'text-blue-400',
+  WARNING: 'text-yellow-400',
+  ERROR:   'text-red-400',
+};
+
+const LOG_LEVEL_BADGE: Record<JobLog['level'], string> = {
+  DEBUG:   'bg-gray-800 text-gray-300',
+  INFO:    'bg-blue-900/60 text-blue-300',
+  WARNING: 'bg-yellow-900/60 text-yellow-300',
+  ERROR:   'bg-red-900/60 text-red-400',
+};
+
+function LogcatPanel({ jobId, autoScroll }: { jobId: string | null; autoScroll: boolean }) {
+  const [logs, setLogs] = useState<JobLog[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [filter, setFilter] = useState<'ALL' | 'INFO' | 'WARNING' | 'ERROR'>('ALL');
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const fetchLogs = useCallback(async () => {
+    if (!jobId) return;
+    try {
+      const data = await api.getJobLogs(jobId);
+      setLogs(data);
+    } catch {
+      // backend unreachable, keep existing logs
+    }
+  }, [jobId]);
+
+  useEffect(() => {
+    if (!jobId) { setLogs([]); return; }
+    setLoading(true);
+    fetchLogs().finally(() => setLoading(false));
+    intervalRef.current = setInterval(fetchLogs, 3000);
+    return () => { if (intervalRef.current) clearInterval(intervalRef.current); };
+  }, [jobId, fetchLogs]);
+
+  // Auto-scroll to bottom when new logs arrive
+  useEffect(() => {
+    if (autoScroll && bottomRef.current) {
+      bottomRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [logs, autoScroll]);
+
+  const visible = filter === 'ALL' ? logs : logs.filter((l) => l.level === filter);
+  const errorCount   = logs.filter((l) => l.level === 'ERROR').length;
+  const warnCount    = logs.filter((l) => l.level === 'WARNING').length;
+
+  if (!jobId) {
+    return (
+      <div className="flex items-center justify-center h-48 text-sm text-muted-foreground">
+        Select a job to view logs
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* Toolbar */}
+      <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-border bg-muted/40">
+        <div className="flex items-center gap-2">
+          {(['ALL', 'INFO', 'WARNING', 'ERROR'] as const).map((lvl) => (
+            <button
+              key={lvl}
+              onClick={() => setFilter(lvl)}
+              className={`text-xs px-2.5 py-1 rounded font-medium transition-colors ${
+                filter === lvl
+                  ? 'bg-primary text-primary-foreground'
+                  : 'bg-background border border-border text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {lvl}
+              {lvl === 'ERROR' && errorCount > 0 && (
+                <span className="ml-1.5 bg-red-500 text-white text-[10px] px-1 rounded-full">{errorCount}</span>
+              )}
+              {lvl === 'WARNING' && warnCount > 0 && (
+                <span className="ml-1.5 bg-yellow-500 text-white text-[10px] px-1 rounded-full">{warnCount}</span>
+              )}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-muted-foreground">
+          {visible.length} entr{visible.length === 1 ? 'y' : 'ies'} · auto-refresh 3s
+        </span>
+      </div>
+
+      {/* Log body — terminal style */}
+      <div className="flex-1 overflow-y-auto font-mono text-xs bg-zinc-950 p-4 space-y-1 min-h-[320px] max-h-[520px]">
+        {loading && logs.length === 0 && (
+          <p className="text-zinc-500 italic">Loading logs…</p>
+        )}
+        {!loading && visible.length === 0 && (
+          <p className="text-zinc-500 italic">No {filter === 'ALL' ? '' : filter + ' '}log entries yet.</p>
+        )}
+        {visible.map((log) => (
+          <div key={log.id} className="flex gap-3 group">
+            {/* Timestamp */}
+            <span className="text-zinc-600 shrink-0 w-[172px]">
+              {new Date(log.created_at).toLocaleString('en-GB', {
+                year: 'numeric', month: '2-digit', day: '2-digit',
+                hour: '2-digit', minute: '2-digit', second: '2-digit',
+                hour12: false,
+              })}
+            </span>
+
+            {/* Level badge */}
+            <span className={`shrink-0 w-16 text-center rounded px-1 font-semibold ${LOG_LEVEL_BADGE[log.level]}`}>
+              {log.level}
+            </span>
+
+            {/* Message */}
+            <span className={`flex-1 break-all ${LOG_LEVEL_STYLE[log.level]}`}>
+              {log.message}
+
+              {/* Expandable metadata for errors */}
+              {log.log_metadata && Object.keys(log.log_metadata).length > 0 && (
+                <details className="mt-1">
+                  <summary className="text-zinc-500 cursor-pointer hover:text-zinc-300 select-none">
+                    ▶ details
+                  </summary>
+                  <div className="mt-1 ml-2 border-l-2 border-zinc-700 pl-2 space-y-0.5">
+                    {Object.entries(log.log_metadata).map(([k, v]) => (
+                      <div key={k} className="text-zinc-400">
+                        <span className="text-zinc-500">{k}: </span>
+                        <span>{String(v ?? '—')}</span>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </span>
+          </div>
+        ))}
+        <div ref={bottomRef} />
+      </div>
+    </div>
+  );
+}
+
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
 export default function ScrapingPage() {
@@ -309,6 +452,8 @@ export default function ScrapingPage() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'logcat' | 'ocr'>('logcat');
+  const [logAutoScroll, setLogAutoScroll] = useState(true);
 
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -577,75 +722,86 @@ export default function ScrapingPage() {
           </div>
         </div>
 
-        {/* ── Right column: image OCR table ── */}
+        {/* ── Right column: logcat + OCR table ── */}
         <div className="xl:col-span-2">
           <div className="bg-card border border-border rounded-xl shadow-sm overflow-hidden">
-            {/* Table header */}
-            <div className="p-5 border-b border-border flex items-center justify-between">
-              <div>
-                <h2 className="font-semibold text-foreground flex items-center gap-2">
-                  <span>📸</span> OCR Results — Per Image
-                </h2>
-                {selectedJob && (
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    Job <span className="font-mono">{selectedJob.id.slice(0, 8)}…</span>
-                    {' · '}
-                    <StatusBadge status={selectedJob.status as JobStatus} />
-                  </p>
-                )}
+
+            {/* Tab bar */}
+            <div className="flex items-center justify-between border-b border-border bg-muted/40 px-4">
+              <div className="flex">
+                {([
+                  { id: 'logcat', label: '🪵 Logcat' },
+                  { id: 'ocr',    label: '📸 OCR Results' },
+                ] as const).map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors -mb-px ${
+                      activeTab === tab.id
+                        ? 'border-primary text-primary'
+                        : 'border-transparent text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
-              {imageRows.length > 0 && (
-                <div className="text-right text-xs text-muted-foreground">
-                  <span className="text-green-600 font-semibold">
-                    {imageRows.filter((r) => r.db_saved).length}
-                  </span>
-                  /{imageRows.length} saved to DB
+              {/* Job ID + status badge in header */}
+              {selectedJob && (
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <span className="font-mono">{selectedJob.id.slice(0, 8)}…</span>
+                  <StatusBadge status={selectedJob.status as JobStatus} />
+                  {activeTab === 'logcat' && (
+                    <label className="flex items-center gap-1 ml-3 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={logAutoScroll}
+                        onChange={(e) => setLogAutoScroll(e.target.checked)}
+                        className="w-3 h-3"
+                      />
+                      <span>Auto-scroll</span>
+                    </label>
+                  )}
                 </div>
               )}
             </div>
 
-            {/* Summary stats */}
-            {imageRows.length > 0 && (
-              <div className="grid grid-cols-4 divide-x divide-border border-b border-border">
-                {[
-                  {
-                    label: 'Total Images',
-                    value: imageRows.length,
-                    color: 'text-foreground',
-                  },
-                  {
-                    label: 'Extracted',
-                    value: imageRows.filter((r) => r.status === 'extracted' || r.status === 'saved').length,
-                    color: 'text-yellow-600',
-                  },
-                  {
-                    label: 'Saved to DB',
-                    value: imageRows.filter((r) => r.db_saved).length,
-                    color: 'text-green-600',
-                  },
-                  {
-                    label: 'Failed',
-                    value: imageRows.filter((r) => r.status === 'failed').length,
-                    color: 'text-red-600',
-                  },
-                ].map((stat) => (
-                  <div key={stat.label} className="px-4 py-3 text-center">
-                    <p className={`text-xl font-bold ${stat.color}`}>{stat.value}</p>
-                    <p className="text-xs text-muted-foreground">{stat.label}</p>
-                  </div>
-                ))}
-              </div>
+            {/* Logcat tab */}
+            {activeTab === 'logcat' && (
+              <LogcatPanel jobId={selectedJobId} autoScroll={logAutoScroll} />
             )}
 
-            {/* Table body */}
-            {imageRowsLoading ? (
-              <div className="p-8 text-center">
-                <div className="w-8 h-8 border-2 border-primary/30 border-t-primary rounded-full animate-spin mx-auto mb-2" />
-                <p className="text-sm text-muted-foreground">Loading image results…</p>
-              </div>
-            ) : (
-              <ImageTable rows={imageRows} />
+            {/* OCR Results tab */}
+            {activeTab === 'ocr' && (
+              <>
+                {/* Summary stats */}
+                {imageRows.length > 0 && (
+                  <div className="grid grid-cols-4 divide-x divide-border border-b border-border">
+                    {[
+                      { label: 'Total Images', value: imageRows.length, color: 'text-foreground' },
+                      { label: 'Extracted',    value: imageRows.filter((r) => r.status === 'extracted' || r.status === 'saved').length, color: 'text-yellow-600' },
+                      { label: 'Saved to DB',  value: imageRows.filter((r) => r.db_saved).length, color: 'text-green-600' },
+                      { label: 'Failed',       value: imageRows.filter((r) => r.status === 'failed').length, color: 'text-red-600' },
+                    ].map((stat) => (
+                      <div key={stat.label} className="px-4 py-3 text-center">
+                        <p className={`text-xl font-bold ${stat.color}`}>{stat.value}</p>
+                        <p className="text-xs text-muted-foreground">{stat.label}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {/* Table body */}
+                {imageRowsLoading ? (
+                  <div className="p-8 text-center">
+                    <div className="w-8 h-8 border-2 border-primary/30 border-t-primary rounded-full animate-spin mx-auto mb-2" />
+                    <p className="text-sm text-muted-foreground">Loading image results…</p>
+                  </div>
+                ) : (
+                  <ImageTable rows={imageRows} />
+                )}
+              </>
             )}
+
           </div>
         </div>
 

@@ -129,6 +129,15 @@ export interface ScrapingJob {
   failed_count: number;
 }
 
+// Log entry for a scraping job
+export interface JobLog {
+  id: string;
+  level: 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR';
+  message: string;
+  log_metadata: Record<string, unknown> | null;
+  created_at: string; // ISO datetime string
+}
+
 // Flagged result for manual review
 export interface FlaggedResult {
   id: string;

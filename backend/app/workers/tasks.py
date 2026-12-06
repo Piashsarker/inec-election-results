@@ -288,16 +288,60 @@ async def _async_run_scraping_job(
         graph = get_agent_graph()
 
         logger.info(f"Discovering polling units for job {job_id}")
-        raw_units = await navigator.discover_all_polling_units(
-            election_type=election_type,
-            target_state=target_state,
-            target_lga=target_lga,
-            target_ward=target_ward,
-        )
+
+        try:
+            raw_units = await navigator.discover_all_polling_units(
+                election_type=election_type,
+                target_state=target_state,
+                target_lga=target_lga,
+                target_ward=target_ward,
+            )
+        except Exception as disc_err:
+            # Navigator failed entirely — log it and fail the job
+            err_msg = f"Navigator failed to discover polling units: {disc_err}"
+            logger.error(err_msg)
+            session.add(JobLog(
+                job_id=job.id,
+                level="ERROR",
+                message=err_msg,
+                log_metadata={
+                    "stage": "discovery",
+                    "election_type": election_type,
+                    "target_state": target_state,
+                    "target_lga": target_lga,
+                    "target_ward": target_ward,
+                    "error_type": type(disc_err).__name__,
+                },
+            ))
+            job.status = JobStatus.FAILED.value
+            job.completed_at = datetime.utcnow()
+            await session.commit()
+            return {"error": err_msg, "job_id": job_id}
 
         # Update total count
         job.total_polling_units = len(raw_units)
         await session.commit()
+
+        if len(raw_units) == 0:
+            warn_msg = (
+                "Discovery returned 0 polling units. "
+                "The election may not have result sheets uploaded yet "
+                "(is_mapped=false on the INEC portal), or the filters matched nothing."
+            )
+            logger.warning(warn_msg)
+            session.add(JobLog(
+                job_id=job.id,
+                level="WARNING",
+                message=warn_msg,
+                log_metadata={
+                    "stage": "discovery",
+                    "election_type": election_type,
+                    "target_state": target_state,
+                    "target_lga": target_lga,
+                    "target_ward": target_ward,
+                },
+            ))
+            await session.commit()
 
         logger.info(f"Found {len(raw_units)} polling units to process")
 
@@ -309,6 +353,13 @@ async def _async_run_scraping_job(
             await session.refresh(job)
             if job.status in ("cancelled", "paused"):
                 logger.info(f"Job {job_id} {job.status} — stopping processing")
+                session.add(JobLog(
+                    job_id=job.id,
+                    level="INFO",
+                    message=f"Job {job.status} by user after processing {success_count + failed_count} units.",
+                    log_metadata={"stage": "interrupted", "status": job.status},
+                ))
+                await session.commit()
                 break
 
             loc = unit_info
@@ -327,11 +378,43 @@ async def _async_run_scraping_job(
                 final_state = await graph.ainvoke(initial_state)
                 if final_state.get("errors"):
                     failed_count += 1
+                    for err in final_state["errors"]:
+                        session.add(JobLog(
+                            job_id=job.id,
+                            level="ERROR",
+                            message=f"PU {pu_data.get('id', 'unknown')}: {err}",
+                            log_metadata={
+                                "stage": "processing",
+                                "polling_unit_id": pu_data.get("id"),
+                                "polling_unit_name": pu_data.get("name"),
+                                "election_type": loc.get("election_type"),
+                                "state": loc.get("state"),
+                                "lga": loc.get("lga"),
+                                "ward": loc.get("ward"),
+                                "error": str(err),
+                            },
+                        ))
                 else:
                     success_count += 1
             except Exception as e:
                 logger.error(f"Error processing PU {pu_data.get('id')}: {e}")
                 failed_count += 1
+                session.add(JobLog(
+                    job_id=job.id,
+                    level="ERROR",
+                    message=f"PU {pu_data.get('id', 'unknown')} raised {type(e).__name__}: {e}",
+                    log_metadata={
+                        "stage": "processing",
+                        "polling_unit_id": pu_data.get("id"),
+                        "polling_unit_name": pu_data.get("name"),
+                        "election_type": loc.get("election_type"),
+                        "state": loc.get("state"),
+                        "lga": loc.get("lga"),
+                        "ward": loc.get("ward"),
+                        "error_type": type(e).__name__,
+                        "error": str(e),
+                    },
+                ))
 
             # Update progress counters
             job.processed_count = success_count + failed_count
