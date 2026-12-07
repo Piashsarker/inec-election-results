@@ -1,8 +1,5 @@
 """Navigator agent for portal navigation and image downloading.
 
-This module provides the navigator agent that handles navigation through
-the INEC portal hierarchy and downloading result sheet images.
-
 Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 2.1
 """
 from __future__ import annotations
@@ -22,6 +19,7 @@ from app.core.scraper.navigator import (
     PortalNavigator,
     State,
     Ward,
+    parse_inec_url,
 )
 
 logger = logging.getLogger("inec_agent.agents.navigator")
@@ -328,29 +326,115 @@ class NavigatorAgent:
         target_state: str | None = None,
         target_lga: str | None = None,
         target_ward: str | None = None,
+        url: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Discover all polling units matching the given criteria.
+        """Discover all polling units for a given election.
 
-        This method navigates through the portal hierarchy to discover
-        all polling units that match the specified filters.
+        When a URL is provided (e.g. https://inecelectionresults.ng/elections/{id}?type=gov)
+        the election ID is extracted and the real INEC REST API is called directly.
 
-        Args:
-            election_type: Target election type (None = all)
-            target_state: Target state (None = all)
-            target_lga: Target LGA (None = all)
-            target_ward: Target ward (None = all)
-
-        Returns:
-            List of polling unit dictionaries with location info
+        Falls back to the legacy hierarchy approach when no URL is supplied and
+        structured filter params are provided instead.
         """
         logger.info(
-            f"Discovering polling units: election_type={election_type}, "
+            f"Discovering polling units: url={url}, election_type={election_type}, "
             f"state={target_state}, lga={target_lga}, ward={target_ward}"
         )
 
+        # ── URL-based path (preferred) ────────────────────────────────────────
+        if url:
+            parsed = parse_inec_url(url)
+            if not parsed.election_id:
+                raise NavigationError(
+                    "discovery",
+                    f"Could not extract election ID from URL: {url}",
+                )
+
+            election_id = parsed.election_id
+            # Override narrow filters if URL contains them
+            if parsed.lga_id:
+                target_lga = parsed.lga_id
+            if parsed.ward_id:
+                target_ward = parsed.ward_id
+
+            logger.info(f"Using election ID from URL: {election_id}")
+
+            # Validate election exists and is active
+            try:
+                election = await self.navigator.get_election(election_id)
+            except NavigationError as e:
+                raise NavigationError("discovery", f"Election {election_id} not found: {e}")
+
+            election_name = election.get("full_name", election_id)
+            is_mapped = election.get("is_mapped", False)
+            logger.info(f"Election: {election_name}, is_mapped={is_mapped}")
+
+            if not is_mapped:
+                raise NavigationError(
+                    "discovery",
+                    f"Election '{election_name}' has no result sheets uploaded yet "
+                    f"(is_mapped=false). INEC has not published results for this election.",
+                    {"election_id": election_id, "election_name": election_name, "is_mapped": False},
+                )
+
+            # Fetch LGAs
+            if target_lga:
+                lgas = [LGA(id=target_lga, name="", code="", state_id="")]
+            else:
+                lgas = await self.navigator.get_lgas_for_election(election_id)
+                if not lgas:
+                    raise NavigationError(
+                        "discovery",
+                        f"No LGAs found for election '{election_name}'. "
+                        "The election may not have result data yet.",
+                        {"election_id": election_id},
+                    )
+
+            polling_units: list[dict[str, Any]] = []
+
+            for lga in lgas:
+                lga_id = lga.id
+
+                # Fetch wards for this LGA
+                if target_ward:
+                    wards = [Ward(id=target_ward, name="", code="", lga_id=lga_id)]
+                else:
+                    try:
+                        wards = await self.navigator.get_wards_for_election_lga(election_id, lga_id)
+                    except NavigationError as e:
+                        logger.error(f"Failed to get wards for LGA {lga_id}: {e}")
+                        continue
+
+                for ward in wards:
+                    ward_id = ward.id
+                    try:
+                        pus = await self.navigator.get_polling_units_for_ward(
+                            election_id, lga_id, ward_id
+                        )
+                        for pu in pus:
+                            polling_units.append({
+                                "election_type": election.get("election_type", {}).get("code", ""),
+                                "election_id": election_id,
+                                "state": election.get("state", {}).get("name", ""),
+                                "lga": lga.name or lga_id,
+                                "ward": ward.name or ward_id,
+                                "polling_unit": {
+                                    "id": pu.id,
+                                    "name": pu.name,
+                                    "code": pu.code,
+                                    "result_url": pu.result_url,
+                                },
+                            })
+                    except NavigationError as e:
+                        logger.error(f"Failed to get PUs for ward {ward_id}: {e}")
+                        continue
+
+            logger.info(f"Discovered {len(polling_units)} polling units via REST API")
+            return polling_units
+
+        # ── Legacy hierarchy path (no URL provided) ───────────────────────────
         polling_units = []
 
-        # Get election types
         if election_type:
             election_types = [ElectionType(id="", name="", code=election_type)]
         else:
@@ -358,8 +442,6 @@ class NavigatorAgent:
 
         for et in election_types:
             et_code = et.code
-
-            # Get states
             if target_state:
                 states = [State(id="", name="", code=target_state)]
             else:
@@ -370,46 +452,34 @@ class NavigatorAgent:
                     continue
 
             for state in states:
-                state_code = state.code
-
-                # Get LGAs
                 if target_lga:
-                    lgas = [LGA(id="", name="", code=target_lga, state_id=state_code)]
+                    lgas = [LGA(id="", name="", code=target_lga, state_id=state.code)]
                 else:
                     try:
-                        lgas = await self.get_lgas(et_code, state_code)
+                        lgas = await self.get_lgas(et_code, state.code)
                     except NavigationError as e:
-                        logger.error(f"Failed to get LGAs for {state_code}: {e}")
+                        logger.error(f"Failed to get LGAs for {state.code}: {e}")
                         continue
 
                 for lga in lgas:
-                    lga_code = lga.code
-
-                    # Get wards
                     if target_ward:
-                        wards = [Ward(id="", name="", code=target_ward, lga_id=lga_code)]
+                        wards = [Ward(id="", name="", code=target_ward, lga_id=lga.code)]
                     else:
                         try:
-                            wards = await self.get_wards(et_code, state_code, lga_code)
+                            wards = await self.get_wards(et_code, state.code, lga.code)
                         except NavigationError as e:
-                            logger.error(f"Failed to get wards for {lga_code}: {e}")
+                            logger.error(f"Failed to get wards for {lga.code}: {e}")
                             continue
 
                     for ward in wards:
-                        ward_code = ward.code
-
-                        # Get polling units
                         try:
-                            pus = await self.get_polling_units(
-                                et_code, state_code, lga_code, ward_code
-                            )
-
+                            pus = await self.get_polling_units(et_code, state.code, lga.code, ward.code)
                             for pu in pus:
                                 polling_units.append({
                                     "election_type": et_code,
-                                    "state": state_code,
-                                    "lga": lga_code,
-                                    "ward": ward_code,
+                                    "state": state.code,
+                                    "lga": lga.code,
+                                    "ward": ward.code,
                                     "polling_unit": {
                                         "id": pu.id,
                                         "name": pu.name,
@@ -417,12 +487,11 @@ class NavigatorAgent:
                                         "result_url": pu.result_url,
                                     },
                                 })
-
                         except NavigationError as e:
-                            logger.error(f"Failed to get polling units for {ward_code}: {e}")
+                            logger.error(f"Failed to get PUs for {ward.code}: {e}")
                             continue
 
-        logger.info(f"Discovered {len(polling_units)} polling units")
+        logger.info(f"Discovered {len(polling_units)} polling units via legacy path")
         return polling_units
 
     def get_download_progress(self) -> dict[str, int]:

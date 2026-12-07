@@ -182,6 +182,7 @@ class ScrapingTask(Task):
 def run_scraping_job(
     self: ScrapingTask,
     job_id: str,
+    url: str | None = None,
     election_type: str | None = None,
     target_state: str | None = None,
     target_lga: str | None = None,
@@ -215,6 +216,7 @@ def run_scraping_job(
             _async_run_scraping_job(
                 self,
                 job_id,
+                url,
                 election_type,
                 target_state,
                 target_lga,
@@ -236,6 +238,7 @@ def run_scraping_job(
 async def _async_run_scraping_job(
     task: ScrapingTask,
     job_id: str,
+    url: str | None,
     election_type: str | None,
     target_state: str | None,
     target_lga: str | None,
@@ -264,9 +267,10 @@ async def _async_run_scraping_job(
         log_entry = JobLog(
             job_id=job.id,
             level="INFO",
-            message=f"Job started with filters: election_type={election_type}, "
+            message=f"Job started with filters: url={url}, election_type={election_type}, "
                     f"state={target_state}, lga={target_lga}, ward={target_ward}",
             log_metadata={
+                "url": url,
                 "election_type": election_type,
                 "target_state": target_state,
                 "target_lga": target_lga,
@@ -313,6 +317,7 @@ async def _async_run_scraping_job(
                 target_state=target_state,
                 target_lga=target_lga,
                 target_ward=target_ward,
+                url=url,
             )
         except Exception as disc_err:
             # Navigator failed entirely — log it and fail the job
@@ -324,6 +329,7 @@ async def _async_run_scraping_job(
                 message=err_msg,
                 log_metadata={
                     "stage": "discovery",
+                    "url": url,
                     "election_type": election_type,
                     "target_state": target_state,
                     "target_lga": target_lga,

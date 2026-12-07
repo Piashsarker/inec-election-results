@@ -112,6 +112,7 @@ async def start_scraping_job(
             "app.workers.tasks.run_scraping_job",
             args=[str(job.id)],
             kwargs={
+                "url": request.url,
                 "election_type": request.election_type,
                 "target_state": request.target_state,
                 "target_lga": request.target_lga,
